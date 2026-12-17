@@ -3,22 +3,10 @@
  * https://github.com/SteamGridDB/decky-steamgriddb/blob/main/src/patches/contextMenuPatch.tsx
  */
 
-import {
-  afterPatch,
-  type Export,
-  fakeRenderComponent,
-  findInReactTree,
-  findInTree,
-  findModuleByExport,
-  MenuItem,
-  Navigation,
-  type Patch,
-} from "@decky/ui";
-import type { FC } from "react";
+import { afterPatch, findInReactTree, findInTree, findVar, MenuItem, Navigation, type Patch } from "@decky/ui";
 
 // Always add before "Properties..."
 const spliceArtworkItem = (children: any[], appid: number) => {
-  children.find((x: any) => x?.key === "properties");
   const propertiesMenuItemIdx = children.findIndex((item) =>
     findInReactTree(item, (x) => x?.onSelected?.toString().includes("AppProperties")),
   );
@@ -47,11 +35,6 @@ const isOpeningAppContextMenu = (items: any[]) => {
   return !!findInReactTree(items, (x) => x?.props?.onSelected?.toString().includes("launchSource"));
 };
 
-const handleItemDupes = (items: any[]) => {
-  const sgdbIdx = items.findIndex((x: any) => x?.key === "cheat-deck");
-  if (sgdbIdx !== -1) items.splice(sgdbIdx, 1);
-};
-
 const patchMenuItems = (menuItems: any[], appid: number) => {
   let updatedAppid: number = appid;
   // find the first menu component that has the correct appid, sometimes the one passed is cached from another context menu
@@ -72,84 +55,87 @@ const patchMenuItems = (menuItems: any[], appid: number) => {
   spliceArtworkItem(menuItems, updatedAppid);
 };
 
-/**
- * Patches the game context menu.
- * @param LibraryContextMenu The game context menu.
- * @returns A patch to remove when the plugin dismounts.
- */
-const contextMenuPatch = (LibraryContextMenu: any) => {
-  const patches: {
-    outer?: Patch;
-    inner?: Patch;
-    unpatch: () => void;
-  } = {
-    unpatch: () => {
-      return null;
-    },
-  };
-  patches.outer = afterPatch(LibraryContextMenu.prototype, "render", (_: Record<string, unknown>[], component: any) => {
-    let appid: number = 1018880;
-    if (component._owner) {
-      appid = component._owner.pendingProps.overview.appid;
-    } else {
-      // Oct 2025 client
-      const foundApp = findInTree(component.props.children, (x) => x?.app?.appid, { walkable: ["props", "children"] });
-      if (foundApp) {
-        appid = foundApp.app.appid;
+const contextMenuPatch = () => {
+  const patches: Patch[] = [];
+  const unpatch = () => {
+    for (const patch of patches.splice(0).reverse()) {
+      try {
+        patch.unpatch();
+      } catch (error) {
+        console.warn("[CheatDeck] Failed to remove menu patch", error);
       }
     }
-
-    if (!patches.inner) {
-      patches.inner = afterPatch(component, "type", (_: any, ret: any) => {
-        // initial render
-        afterPatch(ret.type.prototype, "render", (_: any, ret2: any) => {
-          const menuItems = ret2.props.children[0]; // always the first child
-          if (!isOpeningAppContextMenu(menuItems)) return ret2;
-          try {
-            handleItemDupes(menuItems);
-          } catch (error) {
-            return ret2;
-          }
-          patchMenuItems(menuItems, appid);
-          return ret2;
-        });
-
-        // when steam decides to regresh app overview
-        afterPatch(ret.type.prototype, "shouldComponentUpdate", ([nextProps]: any, shouldUpdate: any) => {
-          try {
-            handleItemDupes(nextProps.children);
-          } catch (error) {
-            // wrong context menu (probably)
-            return shouldUpdate;
-          }
-
-          if (shouldUpdate === true) {
-            patchMenuItems(nextProps.children, appid);
-          }
-
-          return shouldUpdate;
-        });
-        return ret;
-      });
-    } else {
-      spliceArtworkItem(component.props.children, appid);
-    }
-    return component;
-  });
-  patches.unpatch = () => {
-    patches.outer?.unpatch();
-    patches.inner?.unpatch();
   };
-  return patches;
-};
 
-/**
- * Game context menu component.
- */
-export const LibraryContextMenu = fakeRenderComponent(
-  Object.values(findModuleByExport((e: Export) => e?.toString?.().includes("().LibraryContextMenu"))).find((sibling) =>
-    sibling?.toString().includes("navigator:"),
-  ) as FC,
-).type;
+  const hook = (target: any, key: string, handler: (args: any[], result: any) => void) => {
+    patches.push(
+      afterPatch(target, key, (args, result) => {
+        try {
+          handler(args, result);
+        } catch (error) {
+          console.warn("[CheatDeck] Skipping incompatible menu", error);
+        }
+        return result;
+      }),
+    );
+  };
+
+  try {
+    const menu = findVar(
+      (variable) =>
+        variable?.prototype?.AddToNewCollection &&
+        variable.prototype.AddToFavorites &&
+        variable.prototype.BuildManageSubmenu,
+    );
+    if (typeof menu?.prototype?.render !== "function") {
+      console.warn("[CheatDeck] Library context menu unavailable");
+      return;
+    }
+
+    let typePatched = false;
+    let innerPatched = false;
+    let appid: number | undefined;
+    const updateItems = (items: any) => {
+      if (!Array.isArray(items) || !appid) return;
+      const index = items.findIndex((item) => item?.key === "cheat-deck");
+      if (index !== -1) items.splice(index, 1);
+      patchMenuItems(items, appid);
+    };
+
+    hook(menu.prototype, "render", (_, component) => {
+      const children = component?.props?.children;
+      appid = component?._owner?.pendingProps?.overview?.appid;
+      if (!appid && children) {
+        appid = findInTree(children, (x) => x?.app?.appid, { walkable: ["props", "children"] })?.app?.appid;
+      }
+      if (typePatched) {
+        updateItems(children);
+        return;
+      }
+      if (typeof component?.type !== "function") return;
+
+      hook(component, "type", (_, result) => {
+        const prototype = result?.type?.prototype;
+        if (innerPatched || typeof prototype?.render !== "function") return;
+        hook(prototype, "render", (_, rendered) => {
+          const items = rendered?.props?.children?.[0];
+          if (Array.isArray(items) && isOpeningAppContextMenu(items)) updateItems(items);
+        });
+        innerPatched = true;
+        if (typeof prototype.shouldComponentUpdate === "function") {
+          hook(prototype, "shouldComponentUpdate", ([nextProps], shouldUpdate) => {
+            if (shouldUpdate === true) updateItems(nextProps?.children);
+          });
+        }
+      });
+      typePatched = true;
+    });
+    return { unpatch };
+  } catch (error) {
+    unpatch();
+    console.warn("[CheatDeck] Could not install context menu patch", error);
+    return;
+  }
+};
 
 export default contextMenuPatch;
